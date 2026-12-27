@@ -1126,8 +1126,46 @@ def _proxy_connect_timeout_secs() -> int:
     Without this a black-holed proxy hangs until STREAM_TIMEOUT (600s by
     default). It only bounds connection setup, not the stream itself, so
     slow-but-connected responses keep their full budget.
+
+    Applied via the ``timeout`` tuple in ``_execute_post``: with
+    ``stream=True`` curl_cffi derives ``CONNECTTIMEOUT_MS`` from an int
+    timeout, so a session-level ``CONNECTTIMEOUT`` setopt would be
+    overwritten by ``STREAM_TIMEOUT`` on every request.
     """
     return _proxy_env_int("PROXY_CONNECT_TIMEOUT_SECS", 10)
+
+
+# libcurl codes (curl_cffi ``exc.code``) that mean "this proxy/path failed
+# before a usable upstream response": proxy DNS (5), couldn't connect (7),
+# SSL connect error (35), empty reply (52), recv error (56), proxy
+# handshake error (97). Deliberately excluded: host DNS (6), certificate
+# verification (60) and send errors (55) — retrying those on another proxy
+# either cannot help or risks re-sending a request the upstream may
+# already have received. Code 28 (operation timed out) is handled
+# separately by elapsed time, since both connect timeouts and low-speed
+# stalls surface as 28.
+_PROXY_FAILOVER_CODES = frozenset({5, 7, 35, 52, 56, 97})
+
+
+def _is_proxy_connect_error(exc: BaseException, elapsed_secs: Optional[float] = None) -> bool:
+    """True if ``exc`` is a connect/proxy failure safe to fail over.
+
+    Only these failures are retried on the next proxy (and only these mark
+    the proxy for cooldown); anything else fails the request immediately
+    instead of pointlessly re-POSTing it through the rest of the pool.
+    """
+    try:
+        code = int(getattr(exc, "code", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if code == 28:  # OPERATION_TIMEDOUT
+        if elapsed_secs is None:
+            return True
+        # A connect timeout fires at ~PROXY_CONNECT_TIMEOUT_SECS; a
+        # post-send low-speed stall fires much later. Only the former is
+        # a proxy connect failure.
+        return elapsed_secs <= _proxy_connect_timeout_secs() + 5
+    return code in _PROXY_FAILOVER_CODES
 
 
 def _proxy_max_attempts() -> int:
@@ -1151,10 +1189,9 @@ def create_upstream_session(proxies: Optional[Dict[str, str]] = None) -> Session
     session = Session(http_version=CurlHttpVersion.V1_1, proxies=proxies)
     session.curl.setopt(CurlOpt.SSLVERSION, 6)
     session.curl.setopt(CurlOpt.SSL_CIPHER_LIST, TLS12_CIPHERS.encode("utf-8"))
-    try:
-        session.curl.setopt(CurlOpt.CONNECTTIMEOUT, _proxy_connect_timeout_secs())
-    except Exception:  # pragma: no cover - curl builds without the option
-        pass
+    # No CONNECTTIMEOUT here: curl_cffi overwrites it from the per-request
+    # timeout (see _proxy_connect_timeout_secs). The connect bound is
+    # applied in _execute_post via a timeout tuple instead.
     return session
 
 
@@ -1315,7 +1352,12 @@ async def forward_upstream_request(
                 json=payload,
                 headers=headers,
                 stream=True,
-                timeout=STREAM_TIMEOUT,
+                # Tuple timeout: (connect, total). With stream=True an int
+                # timeout would set CONNECTTIMEOUT_MS=STREAM_TIMEOUT and
+                # clobber the per-attempt connect bound; the tuple sets
+                # CONNECTTIMEOUT_MS from the first element and keeps the
+                # low-speed stream protection for the total.
+                timeout=(_proxy_connect_timeout_secs(), STREAM_TIMEOUT),
             )
             return resp, sess
         except Exception:
@@ -1346,19 +1388,25 @@ async def forward_upstream_request(
                     }
                 },
             )
+        attempt_started = time.monotonic()
         try:
             response, session = await asyncio.to_thread(_execute_post, proxies)
         except Exception as exc:
-            # Connect failure via a proxy: cool that proxy down so later
-            # requests skip it, then fail over to the next pool entry.
+            # Only connect/proxy-class failures fail over (and only those
+            # cool the proxy down); other errors are not the proxy's fault
+            # and re-POSTing may duplicate a request already received.
             # Bounded by PROXY_MAX_ATTEMPTS, the failover budget, and only
             # worthwhile when the pool can hand us a different proxy.
             proxy_attempts += 1
-            if proxy_url:
+            connect_error = _is_proxy_connect_error(
+                exc, elapsed_secs=time.monotonic() - attempt_started
+            )
+            if connect_error and proxy_url:
                 await asyncio.to_thread(report_proxy_failure, proxy_url)
             max_attempts = _proxy_max_attempts()
             if (
-                proxies is not None
+                connect_error
+                and proxies is not None
                 and proxy_attempts < max_attempts
                 and proxy_pool_size() > 1
                 and time.monotonic() < failover_deadline
