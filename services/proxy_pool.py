@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import socket
 import threading
+import time
 from typing import Dict, List, Optional
 
 from core.config import PROXY_LIST_FILE
@@ -13,6 +14,10 @@ _proxy_index = 0
 _proxy_lock = threading.Lock()
 _last_proxy_mtimes: Dict[Path, float] = {}
 _proxy_list_loaded = False
+# proxy_url -> monotonic timestamp until which the proxy is skipped after a
+# connect failure. Prevents every request from re-trying known-dead proxies
+# first (free-proxy lists decay fast, so most entries fail on any given day).
+_proxy_cooldown_until: Dict[str, float] = {}
 
 
 def _normalize_proxy(line: str) -> str:
@@ -68,8 +73,39 @@ def load_proxy_list(force: bool = False) -> None:
         _last_proxy_mtimes = current_mtimes
         _proxy_list_loaded = True
         _proxy_pool = list(dict.fromkeys(proxies))
+        # Drop cooldowns for proxies no longer in the pool.
+        live = set(_proxy_pool)
+        for stale in [u for u in _proxy_cooldown_until if u not in live]:
+            del _proxy_cooldown_until[stale]
         if _proxy_pool:
             log.info("Loaded %d proxies into outbound pool.", len(_proxy_pool))
+
+
+def _failure_cooldown_secs() -> int:
+    """Seconds a failed proxy is skipped; 0 disables cooldowns."""
+    try:
+        return max(0, int(os.environ.get("PROXY_FAIL_COOLDOWN_SECS", "60")))
+    except ValueError:
+        return 60
+
+
+def report_proxy_failure(proxy_url: Optional[str]) -> None:
+    """Mark a proxy unusable until the cooldown expires."""
+    if not proxy_url:
+        return
+    cooldown = _failure_cooldown_secs()
+    if cooldown <= 0:
+        return
+    with _proxy_lock:
+        _proxy_cooldown_until[proxy_url] = time.monotonic() + cooldown
+
+
+def report_proxy_success(proxy_url: Optional[str]) -> None:
+    """Clear any cooldown after the proxy connected successfully."""
+    if not proxy_url:
+        return
+    with _proxy_lock:
+        _proxy_cooldown_until.pop(proxy_url, None)
 
 
 def proxy_pool_size() -> int:
@@ -83,8 +119,25 @@ def get_next_outbound_proxy() -> Optional[Dict[str, str]]:
     load_proxy_list()
     with _proxy_lock:
         if _proxy_pool:
-            proxy_url = _proxy_pool[_proxy_index % len(_proxy_pool)]
-            _proxy_index += 1
+            now = time.monotonic()
+            cooldown_enabled = _failure_cooldown_secs() > 0
+            chosen_idx = None
+            fallback_idx = _proxy_index % len(_proxy_pool)
+            fallback_until = float("inf")
+            for offset in range(len(_proxy_pool)):
+                idx = (_proxy_index + offset) % len(_proxy_pool)
+                until = _proxy_cooldown_until.get(_proxy_pool[idx], 0.0)
+                if not cooldown_enabled or until <= now:
+                    chosen_idx = idx
+                    break
+                if until < fallback_until:
+                    fallback_until = until
+                    fallback_idx = idx
+            if chosen_idx is None:
+                # Every proxy is cooling down; use the one that recovers soonest.
+                chosen_idx = fallback_idx
+            _proxy_index = chosen_idx + 1
+            proxy_url = _proxy_pool[chosen_idx]
             return {"http": proxy_url, "https": proxy_url}
 
     custom_proxy = os.environ.get("CUSTOM_OUTBOUND_PROXY", "").strip()

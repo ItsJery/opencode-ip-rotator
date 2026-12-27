@@ -47,7 +47,12 @@ from core.metrics import (
     prom_requests_total,
 )
 from services.discovery import get_default_model, get_discovered_models
-from services.proxy_pool import get_next_outbound_proxy, proxy_pool_size
+from services.proxy_pool import (
+    get_next_outbound_proxy,
+    proxy_pool_size,
+    report_proxy_failure,
+    report_proxy_success,
+)
 
 log = logging.getLogger("services.upstream")
 
@@ -1108,6 +1113,33 @@ def collect_responses_api(response, fallback_model: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # HTTP/1.1 Upstream Transport Execution
 # ---------------------------------------------------------------------------
+def _proxy_env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, str(default))))
+    except ValueError:
+        return default
+
+
+def _proxy_connect_timeout_secs() -> int:
+    """Per-attempt bound on establishing the proxy/upstream connection.
+
+    Without this a black-holed proxy hangs until STREAM_TIMEOUT (600s by
+    default). It only bounds connection setup, not the stream itself, so
+    slow-but-connected responses keep their full budget.
+    """
+    return _proxy_env_int("PROXY_CONNECT_TIMEOUT_SECS", 10)
+
+
+def _proxy_max_attempts() -> int:
+    """Total outbound attempts (first try + failovers) per request."""
+    return _proxy_env_int("PROXY_MAX_ATTEMPTS", 5)
+
+
+def _proxy_failover_budget_secs() -> int:
+    """Wall-clock budget for the whole connect-failover sequence."""
+    return _proxy_env_int("PROXY_FAILOVER_BUDGET_SECS", 45)
+
+
 def create_upstream_session(proxies: Optional[Dict[str, str]] = None) -> Session:
     """Create a fresh HTTP/1.1 session configured with OpenCode-compliant TLS ciphers.
 
@@ -1119,6 +1151,10 @@ def create_upstream_session(proxies: Optional[Dict[str, str]] = None) -> Session
     session = Session(http_version=CurlHttpVersion.V1_1, proxies=proxies)
     session.curl.setopt(CurlOpt.SSLVERSION, 6)
     session.curl.setopt(CurlOpt.SSL_CIPHER_LIST, TLS12_CIPHERS.encode("utf-8"))
+    try:
+        session.curl.setopt(CurlOpt.CONNECTTIMEOUT, _proxy_connect_timeout_secs())
+    except Exception:  # pragma: no cover - curl builds without the option
+        pass
     return session
 
 
@@ -1291,8 +1327,13 @@ async def forward_upstream_request(
     # so a quota-exhausted IP stayed stuck until the daily reset.
     attempted_rotation = False
     attempted_version_bump = False
+    proxy_attempts = 0
+    # No new failover attempt is started past this deadline, so a request
+    # cannot spend attempts * connect-timeout seconds before returning 502.
+    failover_deadline = time.monotonic() + _proxy_failover_budget_secs()
     while True:
         proxies = await asyncio.to_thread(get_next_outbound_proxy)
+        proxy_url = (proxies or {}).get("https") or (proxies or {}).get("http")
         if proxies is None and os.environ.get("REQUIRE_OUTBOUND_PROXY", "").strip().lower() in ("1", "true", "yes"):
             inc_metric("failed_requests")
             return JSONResponse(
@@ -1308,8 +1349,35 @@ async def forward_upstream_request(
         try:
             response, session = await asyncio.to_thread(_execute_post, proxies)
         except Exception as exc:
+            # Connect failure via a proxy: cool that proxy down so later
+            # requests skip it, then fail over to the next pool entry.
+            # Bounded by PROXY_MAX_ATTEMPTS, the failover budget, and only
+            # worthwhile when the pool can hand us a different proxy.
+            proxy_attempts += 1
+            if proxy_url:
+                await asyncio.to_thread(report_proxy_failure, proxy_url)
+            max_attempts = _proxy_max_attempts()
+            if (
+                proxies is not None
+                and proxy_attempts < max_attempts
+                and proxy_pool_size() > 1
+                and time.monotonic() < failover_deadline
+            ):
+                log.warning(
+                    "Outbound proxy attempt %d/%d failed to connect (%s); "
+                    "retrying with the next proxy.",
+                    proxy_attempts,
+                    max_attempts,
+                    exc,
+                )
+                continue
             inc_metric("failed_requests")
-            log.error("Failed connecting to upstream %s: %s", target_url, exc)
+            log.error(
+                "Failed connecting to upstream %s after %d attempt(s): %s",
+                target_url,
+                proxy_attempts,
+                exc,
+            )
             return JSONResponse(
                 status_code=502,
                 content={
@@ -1320,6 +1388,10 @@ async def forward_upstream_request(
                     }
                 },
             )
+
+        # Headers arrived: this proxy works, clear any stale cooldown.
+        if proxy_url:
+            await asyncio.to_thread(report_proxy_success, proxy_url)
 
         if response.status_code == 426 and not attempted_version_bump:
             # Upstream raised its minimum client version. Retry once with a
